@@ -2,23 +2,31 @@
 
 No external APIs. Photos are saved to ./photos/ as JPEG.
 
-Serves HTTPS by default (auto-generated self-signed cert) so that the browser's
-getUserMedia API works for phones on the same LAN — browsers block camera access
-on plain HTTP non-localhost origins.
+This app is Tailscale-first: it is meant to be reached over your tailnet from any
+device (e.g. your phone) regardless of which machine it runs on. It serves HTTPS
+using a *real* Let's Encrypt certificate provisioned by Tailscale for this node's
+MagicDNS name, so the browser's getUserMedia API works without certificate
+warnings (browsers block camera access on insecure origins).
+
+Requires Tailscale:
+  - the `tailscale` CLI on PATH and this node logged in, and
+  - "HTTPS Certificates" + MagicDNS enabled for the tailnet (admin console, once).
 """
 
 from __future__ import annotations
 
 import base64
-import ipaddress
+import json
 import os
 import re
-import socket
-from datetime import datetime, timedelta, timezone
+import shutil
+import subprocess
+import sys
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).parent.resolve()
@@ -111,82 +119,90 @@ async def delete_photo(name: str):
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-def detect_lan_ip() -> str:
-    """Best-effort outward-facing LAN IP without sending any traffic."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+# --- Tailscale integration ---------------------------------------------------
+
+class TailscaleError(RuntimeError):
+    """Raised when Tailscale is unavailable or cert provisioning fails."""
+
+
+def _tailscale_bin() -> str:
+    """Locate the tailscale CLI, falling back to the default Windows install path."""
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    win_default = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe"
+    if win_default.exists():
+        return str(win_default)
+    raise TailscaleError(
+        "tailscale CLI not found on PATH. Install Tailscale and ensure this node is logged in."
+    )
+
+
+def get_tailscale_dns_name() -> str:
+    """Return this node's MagicDNS name (e.g. 'titan.tailXXXX.ts.net').
+
+    Read dynamically so the app is portable to any machine on the tailnet.
+    """
+    ts = _tailscale_bin()
     try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
+        out = subprocess.run(
+            [ts, "status", "--json"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except subprocess.CalledProcessError as exc:
+        raise TailscaleError(f"`tailscale status` failed: {exc.stderr.strip() or exc}") from exc
+
+    data = json.loads(out)
+    dns = (data.get("Self") or {}).get("DNSName", "").rstrip(".")
+    if not dns:
+        raise TailscaleError(
+            "Could not determine this node's MagicDNS name. Is MagicDNS enabled and the node logged in?"
+        )
+    return dns
 
 
-def ensure_cert(lan_ip: str) -> tuple[Path, Path]:
-    """Generate a self-signed cert covering localhost + the LAN IP, if missing."""
+def ensure_tailscale_cert(dns_name: str) -> tuple[Path, Path]:
+    """Provision (or refresh from cache) a real TLS cert for the MagicDNS name.
+
+    Tailscale handles ACME issuance, caching, and renewal; re-running is cheap
+    when a valid cert already exists.
+    """
     CERT_DIR.mkdir(exist_ok=True)
     cert_path = CERT_DIR / "cert.pem"
     key_path = CERT_DIR / "key.pem"
+    ts = _tailscale_bin()
 
-    # Regenerate if the LAN IP changed (so the cert always matches the URL).
-    marker = CERT_DIR / "lan_ip.txt"
-    if cert_path.exists() and key_path.exists() and marker.exists() and marker.read_text().strip() == lan_ip:
-        return cert_path, key_path
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "cameraapp-local")])
-
-    san = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]
     try:
-        san.append(x509.IPAddress(ipaddress.IPv4Address(lan_ip)))
-    except ValueError:
-        pass
+        subprocess.run(
+            [ts, "cert", "--cert-file", str(cert_path), "--key-file", str(key_path), dns_name],
+            capture_output=True, text=True, check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise TailscaleError(
+            f"`tailscale cert {dns_name}` failed: {exc.stderr.strip() or exc}\n"
+            "Ensure 'HTTPS Certificates' is enabled for your tailnet in the admin console."
+        ) from exc
 
-    now = datetime.now(timezone.utc)
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(issuer)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(minutes=5))
-        .not_valid_after(now + timedelta(days=825))
-        .add_extension(x509.SubjectAlternativeName(san), critical=False)
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .sign(key, hashes.SHA256())
-    )
-
-    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.TraditionalOpenSSL,
-        encryption_algorithm=serialization.NoEncryption(),
-    ))
-    marker.write_text(lan_ip)
-    print(f"Generated self-signed cert at {cert_path} (CN=cameraapp-local, SAN includes {lan_ip})")
+    if not (cert_path.exists() and key_path.exists()):
+        raise TailscaleError("tailscale cert reported success but cert/key files are missing.")
     return cert_path, key_path
 
 
 if __name__ == "__main__":
     import uvicorn
+
     host = os.environ.get("HOST", "0.0.0.0")
-    port = int(os.environ.get("PORT", "8000"))
-    use_https = os.environ.get("HTTPS", "1") != "0"
-    lan_ip = detect_lan_ip()
+    port = int(os.environ.get("PORT", "8443"))
+
+    try:
+        dns_name = get_tailscale_dns_name()
+        cert, key = ensure_tailscale_cert(dns_name)
+    except TailscaleError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print("\nThis app requires Tailscale. See the docstring at the top of server.py.", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Photos saved to: {PHOTO_DIR}")
-    if use_https:
-        cert, key = ensure_cert(lan_ip)
-        print(f"Local:  https://localhost:{port}/")
-        print(f"Phone:  https://{lan_ip}:{port}/   (same WiFi — accept the cert warning)")
-        uvicorn.run(app, host=host, port=port, ssl_certfile=str(cert), ssl_keyfile=str(key))
-    else:
-        print(f"Local:  http://localhost:{port}/")
-        print(f"LAN:    http://{lan_ip}:{port}/   (camera will NOT work on phone over plain HTTP)")
-        uvicorn.run(app, host=host, port=port)
+    print(f"Tailscale node:  {dns_name}")
+    print(f"Open on any tailnet device:  https://{dns_name}:{port}/")
+    uvicorn.run(app, host=host, port=port, ssl_certfile=str(cert), ssl_keyfile=str(key))
