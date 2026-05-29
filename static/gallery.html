@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gallery</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: #0a0a0a; color: #eee;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    header {
+      position: sticky; top: 0; z-index: 10;
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 14px 18px; background: #111; border-bottom: 1px solid #222;
+    }
+    header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    header a, header button {
+      background: #222; color: #eee; border: 1px solid #333;
+      padding: 8px 14px; border-radius: 999px; font-size: 14px;
+      text-decoration: none; cursor: pointer;
+    }
+    .meta { padding: 8px 18px; color: #888; font-size: 13px; }
+    .grid {
+      display: grid; gap: 4px; padding: 4px;
+      grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    }
+    .tile {
+      position: relative; aspect-ratio: 1; background: #111;
+      overflow: hidden; cursor: pointer;
+    }
+    .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .tile .name {
+      position: absolute; bottom: 0; left: 0; right: 0;
+      padding: 4px 6px; font-size: 11px; color: #ddd;
+      background: linear-gradient(to top, rgba(0,0,0,0.85), transparent);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .empty {
+      padding: 60px 20px; text-align: center; color: #888;
+    }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.95);
+      display: none; flex-direction: column; z-index: 100;
+    }
+    .lightbox.open { display: flex; }
+    .lb-top {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 12px 18px; color: #eee;
+    }
+    .lb-img { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 8px; }
+    .lb-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
+    .lb-info { padding: 10px 18px; color: #aaa; font-size: 13px; }
+    .lb-actions { padding: 10px 18px 20px; display: flex; gap: 10px; justify-content: center; }
+    .lb-actions a, .lb-actions button {
+      background: #222; color: #eee; border: 1px solid #333;
+      padding: 10px 18px; border-radius: 8px; font-size: 14px;
+      text-decoration: none; cursor: pointer;
+    }
+    .lb-actions .danger { background: #5a1a1a; border-color: #7a2a2a; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Gallery</h1>
+    <div style="display:flex;gap:8px;">
+      <button id="refreshBtn">↻ Refresh</button>
+      <a href="/static/index.html">📷 Camera</a>
+    </div>
+  </header>
+  <div class="meta" id="meta">Loading…</div>
+  <div class="grid" id="grid"></div>
+  <div class="empty" id="empty" hidden>No photos yet. Take some from the Camera page.</div>
+
+  <div class="lightbox" id="lightbox">
+    <div class="lb-top">
+      <button id="lbClose" style="background:none;border:none;color:#eee;font-size:22px;cursor:pointer;">✕</button>
+      <span id="lbName"></span>
+      <span style="width:30px;"></span>
+    </div>
+    <div class="lb-img"><img id="lbImg" alt=""></div>
+    <div class="lb-info" id="lbInfo"></div>
+    <div class="lb-actions">
+      <a id="lbDownload" download>Download</a>
+      <a id="lbOpen" target="_blank" rel="noopener">Open original</a>
+      <button id="lbDelete" class="danger">Delete</button>
+    </div>
+  </div>
+
+  <script>
+    const grid = document.getElementById('grid');
+    const meta = document.getElementById('meta');
+    const empty = document.getElementById('empty');
+    const refreshBtn = document.getElementById('refreshBtn');
+
+    const lb = document.getElementById('lightbox');
+    const lbImg = document.getElementById('lbImg');
+    const lbName = document.getElementById('lbName');
+    const lbInfo = document.getElementById('lbInfo');
+    const lbDownload = document.getElementById('lbDownload');
+    const lbOpen = document.getElementById('lbOpen');
+    const lbDelete = document.getElementById('lbDelete');
+    const lbClose = document.getElementById('lbClose');
+
+    let current = null;
+
+    function fmtSize(b) {
+      if (b < 1024) return b + ' B';
+      if (b < 1024*1024) return (b/1024).toFixed(1) + ' KB';
+      return (b/1024/1024).toFixed(2) + ' MB';
+    }
+
+    async function load() {
+      meta.textContent = 'Loading…';
+      try {
+        const r = await fetch('/api/photos');
+        const j = await r.json();
+        render(j.photos);
+        const total = j.photos.reduce((s, p) => s + p.size_bytes, 0);
+        meta.textContent = `${j.count} photo${j.count === 1 ? '' : 's'} • ${fmtSize(total)}`;
+        empty.hidden = j.count > 0;
+      } catch (e) {
+        meta.textContent = 'Failed to load: ' + e.message;
+      }
+    }
+
+    function render(photos) {
+      grid.innerHTML = '';
+      for (const p of photos) {
+        const tile = document.createElement('div');
+        tile.className = 'tile';
+        tile.innerHTML = `<img loading="lazy" src="${p.url}" alt="${p.filename}"><div class="name">${p.filename}</div>`;
+        tile.addEventListener('click', () => openLightbox(p));
+        grid.appendChild(tile);
+      }
+    }
+
+    function openLightbox(p) {
+      current = p;
+      lbImg.src = p.url;
+      lbName.textContent = p.filename;
+      lbInfo.textContent = `${p.modified} • ${fmtSize(p.size_bytes)}`;
+      lbDownload.href = p.url;
+      lbDownload.setAttribute('download', p.filename);
+      lbOpen.href = p.url;
+      lb.classList.add('open');
+    }
+
+    function closeLightbox() {
+      lb.classList.remove('open');
+      lbImg.src = '';
+      current = null;
+    }
+
+    async function deleteCurrent() {
+      if (!current) return;
+      if (!confirm(`Delete ${current.filename}?`)) return;
+      try {
+        const r = await fetch('/api/photos/' + encodeURIComponent(current.filename), { method: 'DELETE' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        closeLightbox();
+        load();
+      } catch (e) {
+        alert('Delete failed: ' + e.message);
+      }
+    }
+
+    refreshBtn.addEventListener('click', load);
+    lbClose.addEventListener('click', closeLightbox);
+    lbDelete.addEventListener('click', deleteCurrent);
+    lb.addEventListener('click', (e) => { if (e.target === lb) closeLightbox(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLightbox(); });
+
+    load();
+  </script>
+</body>
+</html>

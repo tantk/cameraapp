@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Camera</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #000; color: #eee;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .stage { position: relative; height: 100dvh; display: flex; flex-direction: column; }
+    video, .preview {
+      flex: 1; width: 100%; min-height: 0; object-fit: contain; background: #111;
+    }
+    .preview { display: none; }
+    .topbar {
+      position: absolute; top: 0; left: 0; right: 0; padding: 12px 16px;
+      display: flex; justify-content: space-between; align-items: center;
+      background: linear-gradient(to bottom, rgba(0,0,0,0.6), transparent);
+      z-index: 10;
+    }
+    .topbar a, .topbar button {
+      background: rgba(0,0,0,0.5); color: #eee; border: 1px solid #444;
+      padding: 8px 14px; border-radius: 999px; font-size: 14px;
+      text-decoration: none; cursor: pointer;
+    }
+    .controls {
+      padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+      display: flex; align-items: center; justify-content: space-around;
+      background: #0a0a0a; border-top: 1px solid #222;
+    }
+    .shutter {
+      width: 76px; height: 76px; border-radius: 50%;
+      background: #fff; border: 6px solid #333; cursor: pointer;
+      transition: transform 0.08s;
+    }
+    .shutter:active { transform: scale(0.92); }
+    .shutter[disabled] { opacity: 0.4; cursor: not-allowed; }
+    .icon-btn {
+      width: 56px; height: 56px; border-radius: 50%;
+      background: #222; color: #eee; border: 1px solid #333;
+      font-size: 22px; cursor: pointer;
+    }
+    .icon-btn:disabled { opacity: 0.4; }
+    #status {
+      position: absolute; left: 0; right: 0; bottom: 110px;
+      text-align: center; font-size: 13px; color: #ccc;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+      pointer-events: none;
+    }
+    .preview-actions { display: none; }
+    body.preview-mode .preview-actions { display: flex; }
+    body.preview-mode .live-actions { display: none; }
+    body.preview-mode video { display: none; }
+    body.preview-mode .preview { display: block; }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="topbar">
+      <button id="flipBtn" class="icon-btn" title="Switch camera" style="width:auto;height:auto;border-radius:999px;padding:8px 14px;font-size:14px;">⟳ Flip</button>
+      <a href="/static/gallery.html">Gallery →</a>
+    </div>
+
+    <video id="video" autoplay playsinline muted></video>
+    <img id="preview" class="preview" alt="Captured photo">
+
+    <div id="status">Tap the shutter to take a photo</div>
+
+    <div class="controls">
+      <div class="live-actions" style="display:flex;width:100%;justify-content:space-around;align-items:center;">
+        <button id="startBtn" class="icon-btn" title="Start camera">▶</button>
+        <button id="shutterBtn" class="shutter" disabled aria-label="Capture"></button>
+        <a href="/static/gallery.html" class="icon-btn" style="display:flex;align-items:center;justify-content:center;text-decoration:none;">🖼</a>
+      </div>
+      <div class="preview-actions" style="width:100%;justify-content:space-around;align-items:center;">
+        <button id="retakeBtn" class="icon-btn">✕</button>
+        <button id="saveBtn" class="shutter" style="background:#0a0;border-color:#060;color:#fff;font-size:30px;line-height:64px;">✓</button>
+        <span style="width:56px;"></span>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="canvas" hidden></canvas>
+
+  <script>
+    const video = document.getElementById('video');
+    const preview = document.getElementById('preview');
+    const canvas = document.getElementById('canvas');
+    const startBtn = document.getElementById('startBtn');
+    const shutterBtn = document.getElementById('shutterBtn');
+    const flipBtn = document.getElementById('flipBtn');
+    const retakeBtn = document.getElementById('retakeBtn');
+    const saveBtn = document.getElementById('saveBtn');
+    const statusEl = document.getElementById('status');
+
+    let stream = null;
+    let facing = 'environment';
+    let lastDataUrl = null;
+
+    function setStatus(msg) { statusEl.textContent = msg; }
+
+    async function startCam() {
+      stopCam();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          audio: false,
+        });
+        video.srcObject = stream;
+        await video.play();
+        shutterBtn.disabled = false;
+        const s = stream.getVideoTracks()[0].getSettings();
+        setStatus(`${s.width}×${s.height} • ${s.facingMode || facing}`);
+      } catch (e) {
+        setStatus('Camera error: ' + e.name + ' — ' + e.message);
+        shutterBtn.disabled = true;
+      }
+    }
+
+    function stopCam() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+    }
+
+    function capture() {
+      if (!stream) return;
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) { setStatus('Video not ready'); return; }
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, w, h);
+      lastDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      preview.src = lastDataUrl;
+      document.body.classList.add('preview-mode');
+      setStatus('Preview — tap ✓ to save, ✕ to retake');
+    }
+
+    function retake() {
+      lastDataUrl = null;
+      document.body.classList.remove('preview-mode');
+      setStatus('Tap the shutter to take a photo');
+    }
+
+    async function save() {
+      if (!lastDataUrl) return;
+      saveBtn.disabled = true;
+      setStatus('Saving…');
+      try {
+        const r = await fetch('/api/capture', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ image: lastDataUrl }),
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const j = await r.json();
+        setStatus(`Saved: ${j.filename} (${(j.size_bytes/1024).toFixed(1)} KB)`);
+        document.body.classList.remove('preview-mode');
+        lastDataUrl = null;
+      } catch (e) {
+        setStatus('Save failed: ' + e.message);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    }
+
+    startBtn.addEventListener('click', startCam);
+    shutterBtn.addEventListener('click', capture);
+    retakeBtn.addEventListener('click', retake);
+    saveBtn.addEventListener('click', save);
+    flipBtn.addEventListener('click', () => {
+      facing = facing === 'environment' ? 'user' : 'environment';
+      startCam();
+    });
+
+    // Auto-start on load
+    if (navigator.mediaDevices?.getUserMedia) {
+      startCam();
+    } else {
+      setStatus('getUserMedia not available in this browser');
+    }
+  </script>
+</body>
+</html>
